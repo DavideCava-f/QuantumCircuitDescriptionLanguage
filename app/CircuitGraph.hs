@@ -5,8 +5,8 @@ import qualified Data.Map as Map
 import TypeTree (Type(..), Name, TypedTerm(..), TypedValue(..))
 import CreateDerivation (Concl, TypeDerivation, Tree(..))
 import DerivationZipper
-import Data.Maybe (listToMaybe, isJust, fromMaybe)
-import Data.List (elemIndex)
+import Data.Maybe (listToMaybe, isJust, isNothing, fromMaybe)
+import Data.List (elemIndex, isPrefixOf)
 
 
 -- Step of a path inside a type: L/R = left/right of an arrow, C i = component i of a tuple
@@ -74,10 +74,11 @@ data Config = Config
   { cfgTokens    :: [Token]
   , cfgCircuit   :: ExtCircuit
   , cfgNextLabel :: Int
+  , cfgAsyncIfs  :: [([Int], Label)]  
   } deriving (Show)
 
 emptyConfig :: Config
-emptyConfig = Config [] (Leaf []) 0
+emptyConfig = Config [] (Leaf []) 0 []
 
 data Rule = TLAMBDA Name | TGATE String [TypedTerm] | TTENSOR | TVAR Name | TAPP
             | TDECOMP [Name] | TLET Name | TIF
@@ -153,11 +154,19 @@ waitingAtIf tok = case tokPos tok of
   Pos z (Occ (InPrem y) _ N) | isIfRule z && isJust (ownerOf y [1,2] z)            -> Just z
   _                                                                                -> Nothing
 
+asyncBranch :: Config -> Zipper -> Token -> Maybe Bool
+asyncBranch cfg z tok = listToMaybe
+  [ b | (p, l) <- cfgAsyncIfs cfg, p == pathOf z, Just b <- [Map.lookup l (tokAddr tok)] ]
+
+-- waitingAtIf, except at an if that already fired asynchronously for this token
+blockedAtIf :: Config -> Token -> Maybe Zipper
+blockedAtIf cfg tok = case waitingAtIf tok of
+  Just z | isNothing (asyncBranch cfg z tok) -> Just z
+  _                                          -> Nothing
+
 -- Input positions of a gate axiom, in argument order
 axiomInputs :: Zipper -> [Occ]
 axiomInputs z = [ o | o <- positionsOf z, occFormula o == InConcl, occPol o == N ]
-
------ Application of rules, following the paper -----
 
 ruleAt :: Pos -> Either String Rule
 ruleAt (Pos z occ) = do
@@ -276,6 +285,19 @@ applyIf (Pos z (Occ f path pol)) = case (f, pol) of
       _      -> Nothing
   (InConcl, _)  -> Nothing
 
+asyncIfStep :: Config -> Token -> Maybe Pos
+asyncIfStep cfg tok = case tokPos tok of
+  Pos z (Occ f path N)
+    | isIfRule z, not (guardOwned z f), Just b <- asyncBranch cfg z tok ->
+        down (if b then 1 else 2) z >>= \zb -> mkPos zb f path
+  Pos zb (Occ f path P)
+    | Just k <- childIndex zb, k > 0, Just z <- up zb, isIfRule z
+    , asyncBranch cfg z tok == Just (k == 1) ->
+        mkPos z f path
+  _ -> Nothing
+  where
+    guardOwned z (InPrem y) = isJust (ownerOf y [0] z)
+    guardOwned _ InConcl    = False
 
 applyRule :: Rule -> Pos -> Either String Pos
 applyRule rule pos =
@@ -310,6 +332,7 @@ stepToken tok cfg = do
       return ( tok { tokPos = pos', tokLabel = lOut }
              , cfg { cfgCircuit = modifyAt (tokAddr tok) (++ [Wire g (tokLabel tok) lOut]) (cfgCircuit cfg)
                    , cfgNextLabel = n } )
+    TIF | Just pos' <- asyncIfStep cfg tok -> return (tok { tokPos = pos' }, cfg)
     _ -> do
       pos' <- applyRule rule pos
       return (tok { tokPos = pos' }, cfg)
@@ -328,8 +351,8 @@ fireGate g toks cfg = do
                       , cfg { cfgCircuit = modifyAt (tokAddr t) (++ [gate]) (cfgCircuit cfg)
                             , cfgNextLabel = n + length toks } )
 
-fireIf :: Zipper -> [Token] -> Token -> Config -> Either String ([Token], Config)
-fireIf z toks bitTok cfg = do 
+fireSyncIf :: Zipper -> [Token] -> Token -> Config -> Either String ([Token], Config)
+fireSyncIf z toks bitTok cfg = do 
   (toksThen, circThen, cfgThen) <- runBranch z 1 toks cfg
   (toksElse, circElse, cfgElse) <- runBranch z 2 toks cfgThen
   let toksElse'                 = [(tokLabel tokElse, tokLabel tokThen) | tokElse <- toksElse,  
@@ -347,15 +370,66 @@ fireIf z toks bitTok cfg = do
       newGate    = Cond (tokLabel bitTok) circThen (applyRename circElse)
   listOfTokens <- note (show (pathOf z)) (mapM (reroot z) toksThen)
   return (listOfTokens, cfg {cfgCircuit = modifyAt (tokAddr bitTok) (++ [newGate]) (cfgCircuit cfg), cfgNextLabel = cfgNextLabel cfgElse})
+  
 
-fireAllIfs :: [Token] -> Config -> Either String ([Token], Config)
-fireAllIfs toks cfg = case readyTokens waitingAtIf ifInputs toks of 
+fireAllSyncIfs :: [Token] -> Config -> Either String ([Token], Config)
+fireAllSyncIfs toks cfg = case readyTokens (blockedAtIf cfg) ifInputs toks of 
   Nothing -> Right (toks, cfg)
   Just (z, idxs) -> do
-    (fired, cfg') <- fireIf z (map (toks !!) (init idxs)) (toks !! last idxs) cfg
+    (fired, cfg') <- fireSyncIf z (map (toks !!) (init idxs)) (toks !! last idxs) cfg
     let toks' = [t | (i,t) <- zip [0..] toks, notElem i idxs]++fired
-    fireAllIfs toks' cfg'
+    fireAllSyncIfs toks' cfg'
 
+fireAsyncIf :: [Token] -> Config -> Either String (Maybe ([Token], Config))
+fireAsyncIf toks cfg = case readyTokens (blockedAtIf cfg) ifGuard toks of 
+  Nothing       -> Right Nothing
+  Just (z, i:_) -> let bitToken = (toks !! i) 
+                       l           = tokLabel bitToken 
+                       addr        = tokAddr bitToken 
+                       newCircuit  = branchAt addr l (cfgCircuit cfg)
+                       noBitToken  = take i toks ++ drop (i+1) toks
+                       inside k x  = (pathOf z ++ [k]) `isPrefixOf` pathOf (posNode (tokPos x))
+                       copies x    = [ x { tokAddr = Map.insert l True  addr } | not (inside 2 x) ]
+                                  ++ [ x { tokAddr = Map.insert l False addr } | not (inside 1 x) ]
+                       newToks     = foldr (\x rec -> if tokAddr x == addr then copies x ++ rec else x:rec) [] noBitToken
+                       newCfg      = cfg {cfgCircuit = newCircuit, cfgAsyncIfs = (pathOf z, l) : cfgAsyncIfs cfg}
+                in Right (Just (newToks, newCfg))
+  Just (_, [])  -> Left "fireAsyncIf: No guard token" 
+
+
+branchAt :: Address -> Label -> ExtCircuit -> ExtCircuit
+branchAt _ l (Leaf c)         = Branch c l (Leaf []) (Leaf [])
+branchAt g l (Branch c k e f) = case Map.lookup k g of
+  Just True  -> Branch c k (branchAt (Map.delete k g) l e) f
+  Just False -> Branch c k e (branchAt (Map.delete k g) l f)
+  Nothing    -> Branch c k e f
+
+flatten :: Address -> ExtCircuit -> [Token] -> Int -> Either String (Circuit, [Token], Int)
+flatten _ (Leaf c) toks n = Right (c, toks, n)
+flatten g (Branch c l e f) toks n0 = do
+  let gThen = Map.insert l True g
+      gElse = Map.insert l False g
+  (circThen, toks1, n1) <- flatten gThen e toks  n0
+  (circElse, toks2, n2) <- flatten gElse f toks1 n1
+  let elseToks = [ t | t <- toks2, tokAddr t == gElse ]
+      merge (ts, idsThen, idsElse, n) t
+        | tokAddr t == gElse = Right (ts, idsThen, idsElse, n)          
+        | tokAddr t /= gThen = Right (ts ++ [t], idsThen, idsElse, n)   
+        | otherwise = case [ t' | t' <- elseToks, tokPos t' == tokPos t ] of
+            [t'] | tokLabel t' == tokLabel t ->                         
+                     Right (ts ++ [t { tokAddr = g }], idsThen, idsElse, n)
+                 | otherwise ->                                         
+                     let out = Lab (n + 1)
+                     in Right ( ts ++ [t { tokAddr = g, tokLabel = out }]
+                              , idsThen ++ [Wire "I" (tokLabel t)  out]
+                              , idsElse ++ [Wire "I" (tokLabel t') out]
+                              , n + 1 )
+            _ -> Left ("flatten: the branches on " ++ show l ++ " do not end in the same positions: " ++ showPos (tokPos t))
+  (merged, idsThen, idsElse, n3) <- foldM merge ([], [], [], n2) toks2
+  if length elseToks == length [ t | t <- toks2, tokAddr t == gThen ]
+    then Right ()
+    else Left ("flatten: different number of tokens in the two branches on " ++ show l)
+  return (c ++ [Cond l (circThen ++ idsThen) (circElse ++ idsElse)], merged, n3)
 
 runBranch :: Zipper -> Int -> [Token] -> Config -> Either String ([Token], Circuit, Config)
 runBranch z b toks cfg = do
@@ -364,9 +438,16 @@ runBranch z b toks cfg = do
   toks' <- note "" (mapM (reroot zb) toks)
   let stopCond p = posNode p == zb && occPol(posOcc p) == P
       cfgB       = emptyConfig {cfgTokens = toks', cfgNextLabel = cfgNextLabel cfg}
-  (finalToks, cfgEnd) <- runLoop stopCond toks' cfgB
-  circ                <- note "" (at emptyAddress (cfgCircuit cfgEnd))
-  return (finalToks, circ, cfgEnd) 
+  (finalToks0, cfgEnd0) <- runLoop stopCond toks' cfgB
+  let base = maybe emptyAddress tokAddr (listToMaybe toks)
+  (circ, finalToks, nextB) <- flatten base (cfgCircuit cfgEnd0) finalToks0 (cfgNextLabel cfgEnd0)
+  let cfgEnd = cfgEnd0 { cfgNextLabel = nextB }
+  let inLabels = map tokLabel toks
+      close (ts, ids, n) t
+        | tokLabel t `elem` inLabels = (ts ++ [t { tokLabel = Lab (n + 1) }], ids ++ [Wire "I" (tokLabel t) (Lab (n + 1))], n + 1)
+        | otherwise                  = (ts ++ [t], ids, n)
+      (finalToks', idGates, next) = foldl close ([], [], cfgNextLabel cfgEnd) finalToks
+  return (finalToks', circ ++ idGates, cfgEnd { cfgNextLabel = next })
 
  
 reroot :: Zipper -> Token -> Maybe Token
@@ -380,11 +461,14 @@ reroot z' tok = do
 gateAxiomInputs :: Zipper -> [Pos]
 gateAxiomInputs z = [ Pos z o | o <- axiomInputs z ]
 
--- Positions that must all be occupied before an if-then-else fires (synchronous rule):
+ifGuard :: Zipper -> [Pos]
+ifGuard z = [Pos z0 (Occ InConcl [] P) | Just z0 <- [down 0 z]]
+
+-- Positions that must all be occupied before an if-then-else fires (synchronous rule)
 ifInputs :: Zipper -> [Pos]
 ifInputs z =
   [ Pos z o | o <- positionsOf z, occPol o == N, not (guardOwned o) ]
-  ++ [ Pos z0 (Occ InConcl [] P) | Just z0 <- [down 0 z] ]
+  ++ ifGuard z
   where
     guardOwned (Occ (InPrem y) _ _) = isJust (ownerOf y [0] z)
     guardOwned _                    = False
@@ -401,7 +485,6 @@ readyTokens inPlace required toks = listToMaybe
   , i == head idxs ]
   where itoks = zip [0 ..] toks
 
--- Fires every ready gate, keeping the tokens in their places in the list
 fireAllGates :: [Token] -> Config -> Either String ([Token], Config)
 fireAllGates toks cfg = case readyTokens inMultiGate gateAxiomInputs toks of
   Nothing        -> Right (toks, cfg)
@@ -417,7 +500,7 @@ allNodes :: Zipper -> [Zipper]
 allNodes z = z : concatMap allNodes [ zk | k <- [0 .. length (subForest (focus z)) - 1]
                                          , Just zk <- [down k z] ]
 
--- Initial positions: NDATA (negative positions of the conclusion of pi) and the outputs of the `new` axioms
+-- NDATA
 findInitials :: Zipper -> [Pos]
 findInitials root =
   let ndata     = [ Pos root o | o <- positionsOf root, occPol o == N ]
@@ -435,7 +518,6 @@ addTokens poss cfg =
 
 ----- Identity Application -----
 
--- Identity on every initial wire 
 applyInitialIdentity :: Token -> Config -> (Token, Config)
 applyInitialIdentity tok cfg =
   let n    = cfgNextLabel cfg + 1
@@ -456,32 +538,32 @@ setupInitialTokens cfg =
 runLoop :: (Pos -> Bool) -> [Token] -> Config -> Either String ([Token], Config)
 runLoop stopCond = loop
   where
-    waiting t = stopCond (tokPos t) || isJust (inMultiGate t) || isJust (waitingAtIf t)
-
-    -- one step for one token
+    waiting c t = stopCond (tokPos t) || isJust (inMultiGate t) || isJust (blockedAtIf c t)
     go (done, c) t
-      | waiting t = Right (done ++ [t], c)
+      | waiting c t = Right (done ++ [t], c)
       | otherwise = do
           (t', c') <- stepToken t c
           return (done ++ [t'], c')
-
     loop toks c
       | all (stopCond . tokPos) toks = Right (toks, c)
       | otherwise = do
           (toks1, c1) <- foldM go ([], c) toks
           (toks2, c2) <- fireAllGates toks1 c1
-          (toks3, c3) <- fireAllIfs toks2 c2
+          (toks3, c3) <- fireAllSyncIfs toks2 c2
           if map tokPos toks3 == map tokPos toks
-            then Left ("Deadlock: tokens waiting at " ++ show
-                       [ showPos (tokPos t) | t <- toks3, not (stopCond (tokPos t)) ])
+            then do
+              fired <- fireAsyncIf toks3 c3
+              case fired of
+                Just (toks4, c4) -> loop toks4 c4
+                Nothing          -> Left ("Term wrongly typed: tokens waiting at " ++ show
+                                          [ showPos (tokPos t) | t <- toks3, not (stopCond (tokPos t)) ])
             else loop toks3 c3
 
 runMachine :: Config -> Either String (Circuit, TokenLabelList)
 runMachine cfg0 = do
   let cfg1 = setupInitialTokens cfg0
-  (finalToks, cfgEnd) <- runLoop stopCond (cfgTokens cfg1) cfg1 { cfgTokens = [] }
-  circuit <- maybe (Left "Invalid empty address in the extended circuit")
-                    Right (at emptyAddress (cfgCircuit cfgEnd))
+  (finalToks0, cfgEnd)    <- runLoop stopCond (cfgTokens cfg1) cfg1 { cfgTokens = [] }
+  (circuit, finalToks, _) <- flatten emptyAddress (cfgCircuit cfgEnd) finalToks0 (cfgNextLabel cfgEnd)
   return (circuit, [ (tokPos t, tokLabel t) | t <- finalToks ])
 
 

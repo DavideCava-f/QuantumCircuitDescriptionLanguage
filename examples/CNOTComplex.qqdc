@@ -1,0 +1,1 @@
+x: qbit, y: qbit, z: qbit, w: qbit |- let <x1, y1> = CNOT(x, y) in let <y2, z1> = CNOT(y1, z) in let <z2, w1> = CNOT(z1, w) in <x1, <y2, <z2, w1>>>

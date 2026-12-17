@@ -58,9 +58,13 @@ annotateN k ctx term = case term of
         
         -- Lambdas, add to the context and enter the body 
         Lambda x tyArg body -> do
-            (_, tBody, k1) <- annotateN k ((x, tyArg) : ctx) body
-            let lamTy = TFun tyArg (getTType tBody)
-            return (ctx, TV (TLambda x tyArg tBody lamTy) lamTy, k1)
+            (ctxBody, tBody, k1) <- annotateN k ((x, tyArg) : ctx) body
+            let occurrences c = length (filter ((== x) . fst) c)
+            if occurrences ctxBody > occurrences ctx
+                then Left $ "Error: the linear variable '" ++ x ++ "' must be consumed in the body."
+                else do
+                    let lamTy = TFun tyArg (getTType tBody)
+                    return (ctxBody, TV (TLambda x tyArg tBody lamTy) lamTy, k1)
         -- Pairs, find the typed terms, compute the type and return
         -- Tuples: check the components left to right, threading the context
         Tensor ts -> do

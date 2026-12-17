@@ -1,0 +1,8 @@
+let p : (qbit -> qbit) -> (qbit -> qbit) =
+    if M(H(new 0)) then \f : qbit -> qbit. f
+                   else \f : qbit -> qbit. \x : qbit. H(f x)
+in
+let q : qbit -> qbit =
+    if M(H(new 0)) then \y : qbit. H(y)
+                   else \y : qbit. X(y)
+in p q
