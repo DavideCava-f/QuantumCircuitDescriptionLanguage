@@ -6,7 +6,7 @@ import TypeTree (Type(..), Name, TypedTerm(..), TypedValue(..))
 import CreateDerivation (Concl, TypeDerivation, Tree(..))
 import DerivationZipper
 import Data.Maybe (listToMaybe, isJust, isNothing, fromMaybe)
-import Data.List (elemIndex, isPrefixOf)
+import Data.List (elemIndex, partition)
 
 
 -- Step of a path inside a type: L/R = left/right of an arrow, C i = component i of a tuple
@@ -75,10 +75,11 @@ data Config = Config
   , cfgCircuit   :: ExtCircuit
   , cfgNextLabel :: Int
   , cfgAsyncIfs  :: [([Int], Label)]  
+  , cfgParked    :: [Token]            -- tokens of the `new` axioms inside a branch, waiting for their if to fire
   } deriving (Show)
 
 emptyConfig :: Config
-emptyConfig = Config [] (Leaf []) 0 []
+emptyConfig = Config [] (Leaf []) 0 [] []
 
 data Rule = TLAMBDA Name | TGATE String [TypedTerm] | TTENSOR | TVAR Name | TAPP
             | TDECOMP [Name] | TLET Name | TIF
@@ -129,7 +130,6 @@ isGateAxiom z = case termOf z of
   TGate _ [] _ -> True
   _            -> False
 
--- True if the judgement is the axiom of a gate with several inputs: |- c : (A (x) B) -o C
 isMultiGateAxiom :: Zipper -> Bool
 isMultiGateAxiom z = case termOf z of
   TGate _ [] (TFun (TPair _) _) -> True
@@ -140,8 +140,22 @@ isIfRule z = case termOf z of
   TIf _ _ _ _ -> True
   _           -> False
 
--- Just the axiom if the token is waiting on an input of a multi-input gate:
--- path L : p, with L = input of the arrow and p = which input inside the pair
+isBranch :: Zipper -> Bool
+isBranch z = case (childIndex z, up z) of
+  (Just k, Just p) -> k > 0 && isIfRule p
+  _                -> False
+
+enclosingBranch :: Zipper -> Maybe Zipper
+enclosingBranch z
+  | isBranch z = Just z
+  | otherwise  = up z >>= enclosingBranch
+
+-- Tokens of the `new` axioms that belong to the branch zb at address g. 
+release :: Zipper -> Address -> Config -> [Token]
+release zb g cfg =
+  [ t { tokAddr = g } | t <- cfgParked cfg, enclosingBranch (posNode (tokPos t)) == Just zb ]
+
+-- Just the axiom if the token is waiting on an input of a multi-input gate
 inMultiGate :: Token -> Maybe Zipper
 inMultiGate tok = case tokPos tok of
   Pos z (Occ InConcl (L : _) N) | isMultiGateAxiom z -> Just z
@@ -164,7 +178,6 @@ blockedAtIf cfg tok = case waitingAtIf tok of
   Just z | isNothing (asyncBranch cfg z tok) -> Just z
   _                                          -> Nothing
 
--- Input positions of a gate axiom, in argument order
 axiomInputs :: Zipper -> [Occ]
 axiomInputs z = [ o | o <- positionsOf z, occFormula o == InConcl, occPol o == N ]
 
@@ -353,8 +366,8 @@ fireGate g toks cfg = do
 
 fireSyncIf :: Zipper -> [Token] -> Token -> Config -> Either String ([Token], Config)
 fireSyncIf z toks bitTok cfg = do 
-  (toksThen, circThen, cfgThen) <- runBranch z 1 toks cfg
-  (toksElse, circElse, cfgElse) <- runBranch z 2 toks cfgThen
+  (toksThen, circThen, cfgThen) <- runBranch z 1 (tokAddr bitTok) toks cfg
+  (toksElse, circElse, cfgElse) <- runBranch z 2 (tokAddr bitTok) toks cfgThen
   let toksElse'                 = [(tokLabel tokElse, tokLabel tokThen) | tokElse <- toksElse,  
                                    tokThen <- toksThen, (posOcc . tokPos) tokElse == (posOcc . tokPos) tokThen]
   let applyRename               = map renamePerGate 
@@ -388,10 +401,12 @@ fireAsyncIf toks cfg = case readyTokens (blockedAtIf cfg) ifGuard toks of
                        addr        = tokAddr bitToken 
                        newCircuit  = branchAt addr l (cfgCircuit cfg)
                        noBitToken  = take i toks ++ drop (i+1) toks
-                       inside k x  = (pathOf z ++ [k]) `isPrefixOf` pathOf (posNode (tokPos x))
-                       copies x    = [ x { tokAddr = Map.insert l True  addr } | not (inside 2 x) ]
-                                  ++ [ x { tokAddr = Map.insert l False addr } | not (inside 1 x) ]
+                       copies x    = [ x { tokAddr = Map.insert l True addr }, x { tokAddr = Map.insert l False addr } ]
+                       -- the `new` axioms of each branch start now, in their own branch only
+                       released    = [ t | (k, b) <- [(1, True), (2, False)], Just zb <- [down k z]
+                                         , t <- release zb (Map.insert l b addr) cfg ]
                        newToks     = foldr (\x rec -> if tokAddr x == addr then copies x ++ rec else x:rec) [] noBitToken
+                                     ++ released
                        newCfg      = cfg {cfgCircuit = newCircuit, cfgAsyncIfs = (pathOf z, l) : cfgAsyncIfs cfg}
                 in Right (Just (newToks, newCfg))
   Just (_, [])  -> Left "fireAsyncIf: No guard token" 
@@ -431,18 +446,21 @@ flatten g (Branch c l e f) toks n0 = do
     else Left ("flatten: different number of tokens in the two branches on " ++ show l)
   return (c ++ [Cond l (circThen ++ idsThen) (circElse ++ idsElse)], merged, n3)
 
-runBranch :: Zipper -> Int -> [Token] -> Config -> Either String ([Token], Circuit, Config)
-runBranch z b toks cfg = do
+-- base is the address at which the if fires (the address of its bit token)
+runBranch :: Zipper -> Int -> Address -> [Token] -> Config -> Either String ([Token], Circuit, Config)
+runBranch z b base toks cfg = do
   let note msg = maybe (Left msg) Right 
   zb    <- note "" (down b z)
   toks' <- note "" (mapM (reroot zb) toks)
   let stopCond p = posNode p == zb && occPol(posOcc p) == P
-      cfgB       = emptyConfig {cfgTokens = toks', cfgNextLabel = cfgNextLabel cfg}
-  (finalToks0, cfgEnd0) <- runLoop stopCond toks' cfgB
-  let base = maybe emptyAddress tokAddr (listToMaybe toks)
+      -- the `new` axioms of this branch start together with the tokens that enter it
+      fresh      = release zb base cfg
+      toksB      = toks' ++ fresh
+      cfgB       = emptyConfig {cfgTokens = toksB, cfgNextLabel = cfgNextLabel cfg, cfgParked = cfgParked cfg}
+  (finalToks0, cfgEnd0) <- runLoop stopCond toksB cfgB
   (circ, finalToks, nextB) <- flatten base (cfgCircuit cfgEnd0) finalToks0 (cfgNextLabel cfgEnd0)
   let cfgEnd = cfgEnd0 { cfgNextLabel = nextB }
-  let inLabels = map tokLabel toks
+  let inLabels = map tokLabel (toks ++ fresh)
       close (ts, ids, n) t
         | tokLabel t `elem` inLabels = (ts ++ [t { tokLabel = Lab (n + 1) }], ids ++ [Wire "I" (tokLabel t) (Lab (n + 1))], n + 1)
         | otherwise                  = (ts ++ [t], ids, n)
@@ -562,7 +580,9 @@ runLoop stopCond = loop
 runMachine :: Config -> Either String (Circuit, TokenLabelList)
 runMachine cfg0 = do
   let cfg1 = setupInitialTokens cfg0
-  (finalToks0, cfgEnd)    <- runLoop stopCond (cfgTokens cfg1) cfg1 { cfgTokens = [] }
+      -- a `new` inside a branch only starts when its if fires (ONES↓ in the paper)
+      (parked, active) = partition (isJust . enclosingBranch . posNode . tokPos) (cfgTokens cfg1)
+  (finalToks0, cfgEnd)    <- runLoop stopCond active cfg1 { cfgTokens = [], cfgParked = parked }
   (circuit, finalToks, _) <- flatten emptyAddress (cfgCircuit cfgEnd) finalToks0 (cfgNextLabel cfgEnd)
   return (circuit, [ (tokPos t, tokLabel t) | t <- finalToks ])
 

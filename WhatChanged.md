@@ -223,27 +223,20 @@ No changes.
 What is still the same:
 
 ```hs
-data Position = L | R deriving (Show, Eq)
 data Polarity = P | N deriving (Show, Eq)
 
 emptyAddress :: Address
 emptyAddress = Map.empty
-
-data Rule
-  = TLAMBDA Name
-  | TGATE String [TypedTerm]
-  | TTENSOR
-  | TVAR Name
-  | TAPP
-  | TDECOMP Name Name
-  | TLET Name
-  | TIF
-  deriving (Show)
 ```
 
 What changed:
 
 ```hs
+-- before 
+data Position = L | R deriving (Show, Eq)
+-- after
+data Position = L | R | C Int deriving (Show, Eq) -- C i = component i of a tuple (to determine the control bit)
+
 -- before
 data PosInSeq = Concl | Prem String Int deriving (Show,Eq) =>
 -- after
@@ -299,13 +292,27 @@ data Cable
 data Gate = Wire String Label Label | MultiGate String [Label] [Label] | Cond Label Circuit Circuit
 
   deriving (Show, Eq)
+
+-- before
+data Rule
+  = TLAMBDA Name
+  | TGATE String [TypedTerm]
+  | TTENSOR
+  | TVAR Name
+  | TAPP
+  | TDECOMP Name Name
+  | TLET Name
+  | TIF
+  deriving (Show)
+-- after
+data Rule = TLAMBDA Name | TGATE String [TypedTerm] | TTENSOR | TVAR Name | TAPP
+            | TDECOMP [Name] | TLET Name | TIF
+  deriving (Show)
 ```
 
 What was added:
 
 ```hs
-data Formula = InConcl | InPrem Name deriving (Eq)
-
 instance Show Formula where
   show InConcl    = "Concl"
   show (InPrem x) = "Prem " ++ show x
@@ -320,6 +327,15 @@ data ExtCircuit
   = Leaf Circuit
   | Branch Circuit Label ExtCircuit ExtCircuit
   deriving (Show)
+
+-- Configuration C = (pi, M, E)
+data Config = Config
+  { cfgTokens    :: [Token]
+  , cfgCircuit   :: ExtCircuit
+  , cfgNextLabel :: Int
+  , cfgAsyncIfs  :: [([Int], Label)]  
+  , cfgParked    :: [Token]            -- tokens of the `new` axioms inside a branch, waiting for their if to fire
+  } deriving (Show)
 ```
 
 What was deleted:
@@ -359,30 +375,28 @@ Still uses stopCond to check if a token has arrived to the conclusion with posit
 runLoop :: (Pos -> Bool) -> [Token] -> Config -> Either String ([Token], Config)
 runLoop stopCond = loop
   where
-    waiting t = stopCond (tokPos t) || isJust (inMultiGate t) || isJust (waitingAtIf t)
-
-    -- one step for one token
+    waiting c t = stopCond (tokPos t) || isJust (inMultiGate t) || isJust (blockedAtIf c t)
     go (done, c) t
-      | waiting t = Right (done ++ [t], c)
+      | waiting c t = Right (done ++ [t], c)
       | otherwise = do
           (t', c') <- stepToken t c
           return (done ++ [t'], c')
-
     loop toks c
       | all (stopCond . tokPos) toks = Right (toks, c)
       | otherwise = do
           (toks1, c1) <- foldM go ([], c) toks
           (toks2, c2) <- fireAllGates toks1 c1
-          (toks3, c3) <- fireAllIfs toks2 c2
-          if map tokPos toks3 == map tokPos toks
-            then Left ("Deadlock: tokens waiting at " ++ show
-                       [ showPos (tokPos t) | t <- toks3, not (stopCond (tokPos t)) ])
-            else loop toks3 c3
+          (toks3, c3) <- fireAllSyncIfs toks2 c2
+          if map tokPos toks3 == map tokPos toks -- not a deadlock! asynchronous rule
+            then do
+              fired <- fireAsyncIf toks3 c3
+              case fired of
+                Just (toks4, c4) -> loop toks4 c4
+                Nothing          -> Left ("Term wrongly typed: tokens waiting at " ++ show
+                                          [ showPos (tokPos t) | t <- toks3, not (stopCond (tokPos t)) ])
 ```
 
-The loop ensures all tokens move one step at a time at their given turn and checking that if from one state to another nothing changes there might be a deadlock.
-
-
+The loop ensures all tokens move one step at a time at their given turn and checking that if from one state to another nothing changes there might be a deadlock and the asyncrhonous rule should take place since for well typed terms there is no deadlock.
 
 Also in every turn, I check if there are tokens waiting at a Gate of arity>1 or if-then-else so the Gate or if-then-else can be added to the circuit (if not, it continues without doing anything). 
 
@@ -398,6 +412,28 @@ Checks for tokens waiting either on a Gate of arity>1 or an if-then-else. Used i
 
 Checks if there are tokens waiting on a Gate of arity>1 (``readyToken``) and if there are, it returns the position of these tokens in the token list in format (z, idx) where z is the zipper and idx the list of positions of the tokens waiting. Once having the positions, calls ``fireGate`` for these exact positions which calls applyRule for the gate, advances two positions at one time (for both tokens to continue travelling) and adds the gate to the circuit. Then it changes the toks list so the tokens just processed are updated and calls ``fireAllGates`` again to check weather there are more tokens waiting.
 
-- ``fireAllIfs``
+- ``fireAllSyncIfs``
 
-Checks if there are tokens waiting on an if-then-else (``readyToken``), in particular in the then and else gates, since the if rule automatically fires the conditional gate. Same as with ``fireAllGates``, recieves the position of the tokens waiting in a list of positions and calls ``fireIf``. ``fireIf`` recieves the zipper and runs each branch of the if-then-else (then and else respectively) using ``runBranch`` that simply calls then same function we were using for making tokens travel ``runLoop``, for the specific sub-tree of each branch. Then the tokens in **else** are renamed so it matches the counter of the tokens in **then**. The same is done for the **else** circuit. Also there's a check once the tokens in **else** are renamed that they match the tokens in **then**. Lastly the conditional Gate is created with the bitToken already processed, the circuit-then and the renamed circuit-else. 
+Checks if there are tokens waiting on an if-then-else (``readyToken``), in particular in the then and else gates, since the if rule automatically fires the conditional gate. Same as with ``fireAllGates``, recieves the position of the tokens waiting in a list of positions and calls ``fireSyncIf``. ``fireSyncIf`` recieves the zipper and runs each branch of the if-then-else (then and else respectively) using ``runBranch`` that simply calls then same function we were using for making tokens travel ``runLoop``, for the specific sub-tree of each branch. Then the tokens in **else** are renamed so it matches the counter of the tokens in **then**. The same is done for the **else** circuit. Also there's a check once the tokens in **else** are renamed that they match the tokens in **then**. Lastly the conditional Gate is created with the bitToken already processed, the circuit-then and the renamed circuit-else. 
+
+- ``fireAsyncIf``
+
+Is called when no other tokens can move (deadlock). Checks that the tokens are waiting at if, similar to before, but not in the branches but in the guard. Also, there's a modification in configuration to keep track of the tokens who were executed under an asynchronous rule and also "parked" ones for the bits defined as "new" in branches:
+
+```hs
+-- Configuration C = (pi, M, E)
+data Config = Config
+  { cfgTokens    :: [Token]
+  , cfgCircuit   :: ExtCircuit
+  , cfgNextLabel :: Int
+  , cfgAsyncIfs  :: [([Int], Label)]  
+  , cfgParked    :: [Token]            -- tokens of the `new` axioms inside a branch, waiting for their if to fire
+  } deriving (Show)
+```
+Then after checking that there are tokens waiting at an if for the asynchronous rule to function, we duplicate the pertinent tokens (the ones with the same address, therefore in the if we are looking for). We make a copy for each on every branch True or False. Also I had to fix an error regarding "new" qubits in branches. For example for the following term:
+
+\q: qbit. if M(q) then H(new 0) else new 1
+
+What happened before was that ```findInitials``` created the three tokens from the start: q, new 0 and new 1. All three started moving through the tree and when arriving to new 1, since the token had "no gate to cross" it is already at the conclusion. ``applyIf`` in this case returned nothing since the token was only to get there through ``runBranch``. So for the synchronous rule, this term would have gotten Cond b [] [] which is of course wrong. However the Asynchronous rule, every token is duplicayed, the new 0 token would get a copy for when M(q) = False.
+
+With the changes, only q token starts and the if fires. When q is already waiting at the guard, the new 0 token is realeased and so is the new 1.
